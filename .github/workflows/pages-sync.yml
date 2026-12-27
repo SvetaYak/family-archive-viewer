@@ -1,0 +1,47 @@
+name: Sync encrypted family archive
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch ciphertext and validate format
+        run: |
+          curl --fail --silent --show-error --location --proto '=https' --max-time 60 --retry 2 -o /tmp/encrypted.html https://encrypted-archive-sync-2026.svetayak.chatgpt.site/
+          python3 - <<'PY'
+          import base64, json, pathlib, re
+          pattern = r'const payload=(\{[^;]+\});'
+          upstream = pathlib.Path('/tmp/encrypted.html').read_text()
+          match = re.search(pattern, upstream)
+          if not match:
+              raise ValueError('Missing encrypted update')
+          payload = json.loads(match.group(1))
+          assert set(payload) == {'salt', 'iv', 'data'}
+          raw = {k: base64.b64decode(v, validate=True) for k,v in payload.items()}
+          assert len(raw['salt']) == 16 and len(raw['iv']) == 12 and len(raw['data']) >= 16
+          template = pathlib.Path('index.html').read_text()
+          result, count = re.subn(pattern, lambda _: 'const payload='+json.dumps(payload,separators=(',',':'))+';', template)
+          assert count == 1 and 'id="unlock"' in result
+          pathlib.Path('site').mkdir(exist_ok=True)
+          pathlib.Path('site/index.html').write_text(result)
+          PY
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - uses: actions/deploy-pages@v4
