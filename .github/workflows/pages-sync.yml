@@ -41,6 +41,62 @@ jobs:
           pathlib.Path('site').mkdir(exist_ok=True)
           pathlib.Path('site/index.html').write_text(result)
           PY
+      - name: Read opaque asset manifest
+        id: asset-manifest
+        run: |
+          curl --fail --silent --show-error --proto '=https' --max-time 60 --retry 2 -o /tmp/family-assets-manifest.json https://encrypted-archive-sync-2026.svetayak.chatgpt.site/assets/manifest.json
+          test "$(wc -c </tmp/family-assets-manifest.json)" -le 1000000
+          printf 'sha=%s\n' "$(sha256sum /tmp/family-assets-manifest.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Cache encrypted archive assets
+        uses: actions/cache@v4
+        with:
+          path: .cache/encrypted-assets
+          key: family-ciphertext-v1-${{ steps.asset-manifest.outputs.sha }}
+      - name: Fetch and verify encrypted archive assets
+        run: |
+          python3 - <<'PYTHON'
+          import hashlib, json, pathlib, re, urllib.request, concurrent.futures
+          base = 'https://encrypted-archive-sync-2026.svetayak.chatgpt.site/assets/'
+          def fetch(name, limit):
+              request = urllib.request.Request(base + name, headers={'User-Agent':'family-archive-pages-sync/1'})
+              with urllib.request.urlopen(request, timeout=60) as response:
+                  if response.geturl() != base + name:
+                      raise ValueError('Unexpected asset redirect')
+                  data = response.read(limit + 1)
+                  if len(data) > limit:
+                      raise ValueError('Asset exceeds maximum size')
+                  return data
+          manifest = json.loads(pathlib.Path('/tmp/family-assets-manifest.json').read_bytes())
+          assert set(manifest) == {'v','files'} and manifest['v'] == 1
+          entries = manifest['files']
+          assert 1 <= len(entries) <= 1000
+          ids = set()
+          for f in entries:
+              assert set(f) == {'id','sha','size'}
+              assert re.fullmatch('[a-f0-9]{32}', f['id']) and f['id'] not in ids
+              assert re.fullmatch('[a-f0-9]{64}', f['sha'])
+              assert type(f['size']) is int and 28 < f['size'] <= 25_000_000
+              ids.add(f['id'])
+          assert sum(f['size'] for f in entries) <= 800_000_000
+          directory = pathlib.Path('site/assets')
+          directory.mkdir(parents=True, exist_ok=True)
+          cache = pathlib.Path('.cache/encrypted-assets')
+          cache.mkdir(parents=True, exist_ok=True)
+          def install(f):
+              name = f['id'] + '.bin'
+              cached = cache / name
+              content = cached.read_bytes() if cached.is_file() else b''
+              if len(content) != f['size'] or hashlib.sha256(content).hexdigest() != f['sha']:
+                  content = fetch(name, f['size'])
+              assert len(content) == f['size']
+              assert hashlib.sha256(content).hexdigest() == f['sha']
+              assert not content.startswith(b'\xff\xd8') and not content.startswith(b'%PDF')
+              cached.write_bytes(content)
+              (directory / name).write_bytes(content)
+          with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+              list(pool.map(install, entries))
+          print('Verified encrypted assets:', len(entries))
+          PYTHON
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site
