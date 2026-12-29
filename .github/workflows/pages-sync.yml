@@ -45,8 +45,10 @@ jobs:
         id: asset-manifest
         run: |
           curl --fail --silent --show-error --proto '=https' --max-time 60 --retry 2 -o /tmp/family-assets-manifest.json https://encrypted-archive-sync-2026.svetayak.chatgpt.site/assets/manifest.json
+          curl --fail --silent --show-error --proto '=https' --max-time 60 --retry 2 -o /tmp/family-extra-manifest.json https://encrypted-family-assets-2026-2.svetayak.chatgpt.site/assets/manifest.json
           test "$(wc -c </tmp/family-assets-manifest.json)" -le 1000000
-          printf 'sha=%s\n' "$(sha256sum /tmp/family-assets-manifest.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          test "$(wc -c </tmp/family-extra-manifest.json)" -le 1000000
+          printf 'sha=%s\n' "$(cat /tmp/family-assets-manifest.json /tmp/family-extra-manifest.json | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - name: Cache encrypted archive assets
         uses: actions/cache@v4
         with:
@@ -57,22 +59,30 @@ jobs:
           python3 - <<'PYTHON'
           import hashlib, json, pathlib, re, urllib.request, concurrent.futures
           base = 'https://encrypted-archive-sync-2026.svetayak.chatgpt.site/assets/'
-          def fetch(name, limit):
-              request = urllib.request.Request(base + name, headers={'User-Agent':'family-archive-pages-sync/1'})
+          extra = 'https://encrypted-family-assets-2026-2.svetayak.chatgpt.site/assets/'
+          def fetch(name, limit, origin):
+              assert origin in (base, extra)
+              base_url = origin
+              request = urllib.request.Request(base_url + name, headers={'User-Agent':'family-archive-pages-sync/1'})
               with urllib.request.urlopen(request, timeout=60) as response:
-                  if response.geturl() != base + name:
+                  if response.geturl() != base_url + name:
                       raise ValueError('Unexpected asset redirect')
                   data = response.read(limit + 1)
                   if len(data) > limit:
                       raise ValueError('Asset exceeds maximum size')
                   return data
-          manifest = json.loads(pathlib.Path('/tmp/family-assets-manifest.json').read_bytes())
-          assert set(manifest) == {'v','files'} and manifest['v'] == 1
-          entries = manifest['files']
+          entries = []
+          for file, origin in [('/tmp/family-assets-manifest.json',base),('/tmp/family-extra-manifest.json',extra)]:
+              manifest = json.loads(pathlib.Path(file).read_bytes())
+              assert set(manifest) == {'v','files'} and manifest['v'] == 1
+              assert type(manifest['files']) is list
+              for f in manifest['files']:
+                  assert set(f) == {'id','sha','size'}
+                  entries.append(dict(f, origin=origin))
           assert 1 <= len(entries) <= 1000
           ids = set()
           for f in entries:
-              assert set(f) == {'id','sha','size'}
+              assert set(f) == {'id','sha','size','origin'}
               assert re.fullmatch('[a-f0-9]{32}', f['id']) and f['id'] not in ids
               assert re.fullmatch('[a-f0-9]{64}', f['sha'])
               assert type(f['size']) is int and 28 < f['size'] <= 25_000_000
@@ -87,7 +97,7 @@ jobs:
               cached = cache / name
               content = cached.read_bytes() if cached.is_file() else b''
               if len(content) != f['size'] or hashlib.sha256(content).hexdigest() != f['sha']:
-                  content = fetch(name, f['size'])
+                  content = fetch(name, f['size'], f['origin'])
               assert len(content) == f['size']
               assert hashlib.sha256(content).hexdigest() == f['sha']
               assert not content.startswith(b'\xff\xd8') and not content.startswith(b'%PDF')
